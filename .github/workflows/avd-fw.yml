@@ -1,0 +1,147 @@
+name: Asahi AVD firmware build
+
+on:
+  schedule:
+    # GitHub cannot subscribe to pushes in an unrelated repository.
+    # Check the upstream default branch twice per hour (UTC), offset from main.yml.
+    - cron: "32,2 * * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/avd-fw.yml
+
+# Shared with main.yml's group name would serialize the two workflows entirely;
+# only the publish step needs that, so it gets its own shared group below.
+concurrency:
+  group: avd-fw-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: https://github.com/AsahiLinux/avd-fw.git
+  # H.264 and HEVC are what Moonlight streams; upstream's default is all_free (VP9/AV1 only).
+  VIDEO_CODECS: all
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.upstream.outputs.changed }}
+      revision: ${{ steps.upstream.outputs.revision }}
+
+    steps:
+      - name: Checkout build cache
+        uses: actions/checkout@v4
+
+      - name: Check avd-fw revision
+        id: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          revision="$(git ls-remote "$UPSTREAM_REPO" refs/heads/main | awk '{print $1}')"
+          test -n "$revision"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+
+          previous="$(cat artifacts/avd-fw/upstream-revision.txt 2>/dev/null || true)"
+          if [[ "$revision" != "$previous" || "$GITHUB_EVENT_NAME" != "schedule" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Build required: ${previous:-none} -> $revision"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Upstream unchanged: $revision"
+          fi
+
+  build:
+    needs: check
+    if: ${{ needs.check.outputs.changed == 'true' }}
+    # Same runner as upstream's own CI; meson >= 1.4 is required, which 24.04 lacks.
+    runs-on: ubuntu-26.04-arm
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout exact upstream revision
+        uses: actions/checkout@v4
+        with:
+          repository: AsahiLinux/avd-fw
+          ref: ${{ needs.check.outputs.revision }}
+          fetch-depth: 0 # version.sh runs git describe
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y meson ninja-build clang lld llvm
+
+      - name: Compile AVD firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          meson setup --cross-file=./llvm.ini --prefix /usr -Dvideo-codecs="$VIDEO_CODECS" build
+          grep AVD_ENABLE_CODEC build/config.h
+          meson compile -C build
+          meson install --destdir "$PWD/dst" -C build
+          test -s dst/usr/lib/firmware/apple/avd-fw-v3-t0.bin
+
+      - name: Package firmware and source revision
+        shell: bash
+        env:
+          FW_REVISION: ${{ needs.check.outputs.revision }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          install -m 644 dst/usr/lib/firmware/apple/avd-fw-*.bin dist/
+          printf '%s\n' "$FW_REVISION" > dist/upstream-revision.txt
+          printf '%s\n' "$VIDEO_CODECS" > dist/video-codecs.txt
+          (cd dist && sha256sum avd-fw-*.bin > SHA256SUMS)
+          ls -la dist
+
+      - name: Transfer compiled output to publishing job
+        uses: actions/upload-artifact@v4
+        with:
+          name: avd-fw
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [check, build]
+    if: ${{ needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # Both workflows push to main; never let them publish at the same time.
+    concurrency:
+      group: build-cache-publish
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout cache repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Download compiled firmware
+        uses: actions/download-artifact@v4
+        with:
+          name: avd-fw
+          path: artifacts/avd-fw/
+
+      - name: Commit the firmware to the repository
+        shell: bash
+        env:
+          FW_REVISION: ${{ needs.check.outputs.revision }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add artifacts/avd-fw
+          if git diff --cached --quiet; then
+            echo "No artifact changes to commit."
+            exit 0
+          fi
+          git commit -m "build: update Asahi AVD firmware (${FW_REVISION:0:12})"
+          git pull --rebase origin main
+          git push origin HEAD:main
